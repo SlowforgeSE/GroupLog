@@ -325,7 +325,7 @@ end
 
 local function Announce(key, p, isLeader)
     if not db.chatAlerts or not (p.rating or IsScammer(p)) then return end
-    local before = math.max(0, (p.times or 1) - 1)
+    local before = p.times or 0
     local warn = ShouldWarn(p) and (HEX_RED .. "Warning:|r ") or ""
     DEFAULT_CHAT_FRAME:AddMessage(HEX_GOLD .. "[GroupLog]|r " .. warn .. ColoredName(key, p.class)
         .. (isLeader and (HEX_DIM .. " (leader)|r") or "") .. " " .. StarString(p.rating)
@@ -393,7 +393,8 @@ local function CheckWarnings()
     end
 end
 
-local rescanQueued
+local rescanQueued, logQueued
+local LOG_AFTER = 60
 local function ScanGroup()
     if not db then return end
     if not IsInGroup() then
@@ -415,7 +416,7 @@ local function ScanGroup()
     if IsInRaid() then session.raid = true end
     UpdateZone()
 
-    local present, unknown, leader = {}, false, nil
+    local present, unknown, leader, pending = {}, false, nil, false
     for _, unit in ipairs(GroupUnits()) do
         if UnitExists(unit) and not UnitIsUnit(unit, "player") then
             local key = KeyFromUnit(unit)
@@ -425,26 +426,36 @@ local function ScanGroup()
                 present[key] = true
                 local isLeader = UnitIsGroupLeader(unit)
                 if isLeader then leader = key end
-                local p = GetPlayer(key, true)
+                local p = db.players[key]
                 local m = session.members[key]
                 if not m then
-                    m = { joined = time() }
+                    m = { joined = time(), logged = false }
                     session.members[key] = m
-                    p.times = (p.times or 0) + 1
-                    if session.zone then p.zone = session.zone end
-                    UpdateFromUnit(p, unit)
-                    if not SilenceReason(key, p, unit) then Announce(key, p, isLeader) end
+                    if p and not SilenceReason(key, p, unit) then Announce(key, p, isLeader) end
                 else
                     m.left, m.leftAt = nil, nil
-                    UpdateFromUnit(p, unit)
+                    if m.logged == nil then m.logged = true end
                 end
-                p.last = time()
-                m.class = p.class
+                UpdateFromUnit(m, unit)
+                if not m.logged then
+                    if session.wasInInstance or time() - m.joined >= LOG_AFTER then
+                        m.logged = true
+                        p = GetPlayer(key, true)
+                        p.times = (p.times or 0) + 1
+                        if session.zone then p.zone = session.zone end
+                    else
+                        pending = true
+                    end
+                end
+                if p then
+                    UpdateFromUnit(p, unit)
+                    if m.logged then p.last = time() end
+                end
                 if UnitGroupRolesAssigned then
                     local role = UnitGroupRolesAssigned(unit)
                     if role and role ~= "NONE" then m.role = role end
                 end
-                m.silenced = SilenceReason(key, p, unit)
+                m.silenced = SilenceReason(key, p or { guid = m.guid }, unit)
             end
         end
     end
@@ -465,17 +476,23 @@ local function ScanGroup()
         C_Timer.After(2, function() rescanQueued = false; ScanGroup() end)
     end
 
+    if pending and not logQueued then
+        logQueued = true
+        C_Timer.After(LOG_AFTER + 1, function() logQueued = false; ScanGroup() end)
+    end
     if joined then C_Timer.After(1, CheckWarnings) else CheckWarnings() end
     Refresh()
 end
 
 local function PromptMembers(s)
     local list, skipped = {}, 0
-    for key in pairs(s.members) do
-        if SilenceReason(key, db.players[key]) then
-            skipped = skipped + 1
-        else
-            list[#list + 1] = key
+    for key, m in pairs(s.members) do
+        if m.logged ~= false or db.players[key] then
+            if SilenceReason(key, db.players[key]) then
+                skipped = skipped + 1
+            else
+                list[#list + 1] = key
+            end
         end
     end
     table.sort(list, function(a, b) return (s.members[a].joined or 0) < (s.members[b].joined or 0) end)
@@ -491,7 +508,7 @@ function EndSession()
     s.ended = now
     for key, m in pairs(s.members) do
         local p = db.players[key]
-        if p then
+        if p and m.logged ~= false then
             p.last = m.left or now
             if s.zone then p.zone = s.zone end
         end
@@ -852,7 +869,7 @@ end
 
 local function FillPlayerRow(r, item)
     r.key = item.key
-    local p = db.players[item.key] or {}
+    local p = db.players[item.key] or item.m or {}
     r.bar:SetColorTexture(ClassRGB(p.class))
     r.name:SetText(ColoredName(item.key, p.class) .. (item.leader and (" " .. HEX_GOLD .. "Leader|r") or ""))
     r.sub:SetText(item.sub or "")
@@ -885,12 +902,13 @@ local function BuildGroupPage(f)
         if session then
             for key, m in pairs(session.members) do
                 if not m.left then
-                    local p = db.players[key] or {}
+                    local p = db.players[key] or m
                     data[#data + 1] = {
                         key = key,
+                        m = m,
                         joined = m.joined or 0,
                         leader = session.leader == key,
-                        silenced = SilenceReason(key, db.players[key]),
+                        silenced = SilenceReason(key, db.players[key] or { guid = m.guid }),
                         sub = Join({ ClassName(p.class), m.role and ROLE_TEXT[m.role], p.level and ("Level " .. p.level) }),
                     }
                 end
