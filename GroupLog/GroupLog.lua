@@ -27,7 +27,8 @@ local DEFAULTS = {
     silenceAlts = true,
     chatAlerts = true,
     inviteWarning = true,
-    leaderWarning = true,
+    groupWarning = true,
+    overlayAll = false,
     tooltip = true,
     promptOnLeave = true,
     promptMinMinutes = 5,
@@ -40,9 +41,9 @@ local DEFAULTS = {
 
 local db, myKey, myRealm
 local session, lastSession
-local frame, prompt, editor, inviteWarn
+local frame, prompt, editor, inviteWarn, tradeWarn
 local controls = {}
-local Refresh, EndSession, ShowPrompt, OpenEditor
+local Refresh, EndSession, ShowPrompt, OpenEditor, UpdateOverlay, ShowBanner
 
 local function Print(msg)
     DEFAULT_CHAT_FRAME:AddMessage(HEX_GOLD .. "GroupLog|r: " .. tostring(msg))
@@ -309,9 +310,8 @@ local function SetRating(key, n)
 end
 
 local function Alert(text)
-    if RaidNotice_AddMessage and RaidWarningFrame and ChatTypeInfo and ChatTypeInfo.RAID_WARNING then
-        RaidNotice_AddMessage(RaidWarningFrame, text, ChatTypeInfo.RAID_WARNING)
-    elseif UIErrorsFrame then
+    local shown = ShowBanner and pcall(ShowBanner, text)
+    if not shown and UIErrorsFrame then
         UIErrorsFrame:AddMessage(text, C_RED[1], C_RED[2], C_RED[3])
     end
     SafeCall(PlaySound, (SOUNDKIT and SOUNDKIT.RAID_WARNING) or 8959)
@@ -326,7 +326,8 @@ end
 local function Announce(key, p, isLeader)
     if not db.chatAlerts or not (p.rating or IsScammer(p)) then return end
     local before = math.max(0, (p.times or 1) - 1)
-    DEFAULT_CHAT_FRAME:AddMessage(HEX_GOLD .. "[GroupLog]|r " .. ColoredName(key, p.class)
+    local warn = ShouldWarn(p) and (HEX_RED .. "Warning:|r ") or ""
+    DEFAULT_CHAT_FRAME:AddMessage(HEX_GOLD .. "[GroupLog]|r " .. warn .. ColoredName(key, p.class)
         .. (isLeader and (HEX_DIM .. " (leader)|r") or "") .. " " .. StarString(p.rating)
         .. NoteSuffix(p) .. HEX_DIM .. " · grouped " .. before .. "× before|r")
 end
@@ -351,16 +352,45 @@ local function GroupUnits()
     return units
 end
 
-local function CheckLeader()
-    if not db.leaderWarning or not session or not session.leader then return end
-    local key = session.leader
-    local p = db.players[key]
-    if not ShouldWarn(p) or SilenceReason(key, p) then return end
-    if session.warnedLeader == key then return end
-    session.warnedLeader = key
-    Alert("GroupLog: the group leader " .. ShortName(key) .. " is someone " .. WarnReason(p))
-    Print(HEX_RED .. "Heads up:|r the group leader " .. ColoredName(key, p.class) .. " "
-        .. StarString(p.rating) .. NoteSuffix(p))
+local function ShortNote(p)
+    local note = NoteText(p)
+    if not note or note == "" then return nil end
+    if #note > 40 then note = note:sub(1, 37) .. "..." end
+    return note
+end
+
+local function CheckWarnings()
+    if not db.groupWarning or not session then return end
+    session.warned = session.warned or {}
+    local fresh = {}
+    for key, m in pairs(session.members) do
+        local p = db.players[key]
+        if not m.left and not session.warned[key] and ShouldWarn(p) and not SilenceReason(key, p) then
+            session.warned[key] = true
+            fresh[#fresh + 1] = key
+        end
+    end
+    if #fresh == 0 then return end
+    session.overlayClosed = nil
+    if UpdateOverlay then UpdateOverlay() end
+    table.sort(fresh, function(a, b)
+        if (a == session.leader) ~= (b == session.leader) then return a == session.leader end
+        return a < b
+    end)
+    local function Label(key)
+        return ShortName(key) .. (key == session.leader and " (leader)" or "")
+    end
+    if #fresh == 1 then
+        local key = fresh[1]
+        local p = db.players[key]
+        local why = WarnReason(p)
+        local note = ShortNote(p)
+        Alert("GroupLog warning: " .. Label(key) .. " is in your group - " .. why .. (note and (", " .. note) or ""))
+    else
+        local names = {}
+        for i, key in ipairs(fresh) do names[i] = Label(key) end
+        Alert("GroupLog warning: " .. #fresh .. " players you flagged are in your group: " .. table.concat(names, ", "))
+    end
 end
 
 local rescanQueued
@@ -369,6 +399,7 @@ local function ScanGroup()
     if not IsInGroup() then
         if session then EndSession() end
         db.session = nil
+        UpdateOverlay()
         return
     end
     local joined = false
@@ -434,7 +465,7 @@ local function ScanGroup()
         C_Timer.After(2, function() rescanQueued = false; ScanGroup() end)
     end
 
-    if joined then C_Timer.After(1, CheckLeader) else CheckLeader() end
+    if joined then C_Timer.After(1, CheckWarnings) else CheckWarnings() end
     Refresh()
 end
 
@@ -557,6 +588,7 @@ local function CreatePanel(name, w, h, title)
     if ok and close then
         close:SetPoint("TOPRIGHT", -2, -2)
         close:SetScript("OnClick", function() f:Hide() end)
+        f.close = close
     end
     f:Hide()
     return f
@@ -1000,28 +1032,30 @@ local function BuildSettingsPage(f)
     SectionHeader(page, "Alerts", X, -132)
     CheckBox(page, "Chat message when rated players join", X, -150,
         function() return db.chatAlerts end, function(v) db.chatAlerts = v end)
-    CheckBox(page, "Warn when a low-rated player invites you", X, -174,
+    CheckBox(page, "Warn when a low-rated player invites or trades", X, -174,
         function() return db.inviteWarning end, function(v) db.inviteWarning = v end)
-    CheckBox(page, "Warn when the group leader is low-rated", X, -198,
-        function() return db.leaderWarning end, function(v) db.leaderWarning = v end)
-    CheckBox(page, "Show ratings in unit tooltips", X, -222,
+    CheckBox(page, "Alert when someone rated low is in your group", X, -198,
+        function() return db.groupWarning end, function(v) db.groupWarning = v end)
+    CheckBox(page, "Keep the group overlay open for anyone you rated", X, -222,
+        function() return db.overlayAll end, function(v) db.overlayAll = v; UpdateOverlay() end)
+    CheckBox(page, "Show ratings in unit tooltips", X, -246,
         function() return db.tooltip end, function(v) db.tooltip = v end)
-    CheckBox(page, "Ask to rate the group after a dungeon", X, -246,
+    CheckBox(page, "Ask to rate the group after a dungeon", X, -270,
         function() return db.promptOnLeave end, function(v) db.promptOnLeave = v end)
-    CheckBox(page, "Ask to rate after a trade", X, -270,
+    CheckBox(page, "Ask to rate after a trade", X, -294,
         function() return db.tradePrompt end, function(v) db.tradePrompt = v end)
-    CheckBox(page, "Scammer tag always warns", X, -294,
+    CheckBox(page, "Scammer tag always warns", X, -318,
         function() return db.scammerWarns end, function(v) db.scammerWarns = v end)
-    CheckBox(page, "Show minimap button", X, -318,
+    CheckBox(page, "Show minimap button", X, -342,
         function() return not db.hideMinimap end,
         function(v)
             db.hideMinimap = not v
             if GroupLogMinimapButton then GroupLogMinimapButton:SetShown(v) end
         end)
 
-    SectionHeader(page, "Warn at this rating or lower", X, -354)
+    SectionHeader(page, "Warn at this rating or lower", X, -378)
     for i = 1, 3 do
-        CheckBox(page, i .. (i == 1 and " star" or " stars"), X + 3 + (i - 1) * 100, -378,
+        CheckBox(page, i .. (i == 1 and " star" or " stars"), X + 3 + (i - 1) * 100, -402,
             function() return db.warnThreshold == i end,
             function() db.warnThreshold = i end, true)
     end
@@ -1086,7 +1120,7 @@ local function SelectTab(i)
 end
 
 local function BuildFrame()
-    local f = CreatePanel("GroupLogFrame", 680, 520, "GroupLog")
+    local f = CreatePanel("GroupLogFrame", 680, 548, "GroupLog")
     tinsert(UISpecialFrames, "GroupLogFrame")
     f.subtitle = Text(f, "GameFontDisableSmall")
     f.subtitle:SetPoint("LEFT", f.title, "RIGHT", 10, -1)
@@ -1129,6 +1163,7 @@ local function BuildFrame()
 end
 
 function Refresh()
+    UpdateOverlay()
     if not frame or not frame:IsShown() then return end
     frame.pages[frame.tab or 1]:Update()
     local count = 0
@@ -1366,44 +1401,331 @@ function ShowPrompt(s)
     pr:Raise()
 end
 
-local function BuildInviteWarning()
-    local f = CreatePanel("GroupLogInviteWarning", 400, 150, "")
+local INVITE_W, INVITE_H = 440, 186
+
+local function FindInvitePopup()
+    for i = 1, 4 do
+        local f = _G["StaticPopup" .. i]
+        if f and f:IsShown() and f.which == "PARTY_INVITE" then return f end
+    end
+    return nil
+end
+
+local function TagLine(p)
+    local list = SortedTags(p and p.tags)
+    if #list == 0 then return nil end
+    for i, t in ipairs(list) do
+        list[i] = (IS_BAD[t] and HEX_RED or "|cff9fd98a") .. t .. "|r"
+    end
+    return table.concat(list, HEX_DIM .. "  ·  |r")
+end
+
+local function InviteTimeoutDefault()
+    local d = StaticPopupDialogs and StaticPopupDialogs.PARTY_INVITE
+    local t = d and tonumber(d.timeout)
+    if t and t > 0 then return t end
+    return 60
+end
+
+local function BuildWarnPanel(name, strata, left, right)
+    local f = CreatePanel(name, INVITE_W, left and INVITE_H or (INVITE_H - 40), "")
+    f:SetFrameStrata(strata)
     f:SetFrameLevel(60)
-    Box(f, { 0.06, 0.06, 0.08, 0.97 }, C_RED, true)
+    if f.close and left then f.close:Hide() end
+    Box(f, { 0.06, 0.06, 0.08, 1 }, C_RED, true)
     f.title:SetTextColor(1, 1, 1)
     f.title:SetFontObject("GameFontHighlight")
-    f.rated = Text(f, "GameFontDisableSmall")
-    f.rated:SetPoint("TOPLEFT", 14, -32)
+    f.head = Text(f, "GameFontNormalSmall")
+    f.head:SetPoint("TOPLEFT", 14, -34)
+    f.head:SetText("GroupLog warning")
+    f.head:SetTextColor(C_RED[1], C_RED[2], C_RED[3])
+    f.rated = Text(f, "GameFontHighlightSmall")
+    f.rated:SetPoint("TOPLEFT", 14, -54)
+    f.tags = Text(f, "GameFontHighlightSmall")
+    f.tags:SetPoint("TOPLEFT", 14, -76)
+    f.tags:SetPoint("RIGHT", -14, 0)
     f.note = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    f.note:SetPoint("TOPLEFT", 14, -52)
-    f.note:SetWidth(372)
+    f.note:SetPoint("TOPLEFT", 14, -98)
+    f.note:SetWidth(INVITE_W - 28)
     f.note:SetJustifyH("LEFT")
     f.note:SetTextColor(0.81, 0.78, 0.72)
-    local decline = Button(f, "Decline", 100, 22, function()
-        SafeCall(DeclineGroup)
-        SafeCall(StaticPopup_Hide, "PARTY_INVITE")
-        f:Hide()
+    if f.note.SetMaxLines then f.note:SetMaxLines(2) end
+    f.timer = Text(f, "GameFontDisableSmall")
+    f.timer:SetPoint("BOTTOMLEFT", 14, 18)
+    if left and right then
+        local r = Button(f, right[1], 110, 24, function() right[2](); f:Hide() end)
+        r:SetPoint("BOTTOMRIGHT", -14, 12)
+        local l = Button(f, left[1], 110, 24, function() left[2](); f:Hide() end)
+        l:SetPoint("RIGHT", r, "LEFT", -8, 0)
+    end
+    return f
+end
+
+local function FillWarnPanel(f, key, p, title)
+    f.title:SetText(ColoredName(key, p.class) .. " " .. title)
+    f.rated:SetText(Join({
+        p.rating and ("You rated them " .. StarString(p.rating)) or "Tagged as a scammer",
+        p.ratedAt and Ago(p.ratedAt),
+        p.times and p.times > 0 and ("grouped " .. p.times .. "×"),
+        p.trades and p.trades > 0 and ("traded " .. p.trades .. "×"),
+    }, HEX_DIM .. "  ·  |r"))
+    f.tags:SetText(TagLine(p) or (HEX_DIM .. "No tags|r"))
+    f.note:SetText(p.note and p.note ~= "" and ("\"" .. Esc(p.note) .. "\"") or (HEX_DIM .. "No remark|r"))
+    f.timer:SetText("")
+end
+
+local function BuildInviteWarning()
+    local f = BuildWarnPanel("GroupLogInviteWarning", "FULLSCREEN_DIALOG",
+        { "Accept", function()
+            SafeCall(AcceptGroup)
+            SafeCall(StaticPopup_Hide, "PARTY_INVITE")
+        end },
+        { "Decline", function()
+            SafeCall(DeclineGroup)
+            SafeCall(StaticPopup_Hide, "PARTY_INVITE")
+        end })
+    f:SetScript("OnUpdate", function(self, elapsed)
+        self.tick = (self.tick or 0) + elapsed
+        if self.tick < 0.2 then return end
+        self.tick = 0
+        local left
+        if self.popup then
+            if not self.popup:IsShown() or self.popup.which ~= "PARTY_INVITE" then
+                self:Hide()
+                return
+            end
+            left = tonumber(self.popup.timeleft)
+        end
+        if not left or left <= 0 then left = self.expires - GetTime() end
+        if left <= 0 then
+            self:Hide()
+            return
+        end
+        self.timer:SetText("Expires in " .. math.ceil(left) .. "s")
     end)
-    decline:SetPoint("BOTTOMRIGHT", -14, 12)
-    local ok = Button(f, "Got it", 100, 22, function() f:Hide() end)
-    ok:SetPoint("RIGHT", decline, "LEFT", -8, 0)
     inviteWarn = f
     return f
 end
 
 local function ShowInviteWarning(key, p)
     local f = inviteWarn or BuildInviteWarning()
-    f.title:SetText(ColoredName(key, p.class) .. " invited you to a group")
-    f.rated:SetText("You rated them " .. StarString(p.rating) .. "  " .. (p.ratedAt and Ago(p.ratedAt) or ""))
-    f.note:SetText(NoteText(p) or "No remark")
+    FillWarnPanel(f, key, p, "invited you to a group")
+    f.expires = GetTime() + InviteTimeoutDefault()
+    f.tick = 1
     f:ClearAllPoints()
-    if StaticPopup1 and StaticPopup1:IsShown() then
-        f:SetPoint("TOP", StaticPopup1, "BOTTOM", 0, -8)
+    f.popup = FindInvitePopup()
+    if f.popup then
+        f:SetPoint("TOP", f.popup, "TOP", 0, 16)
     else
-        f:SetPoint("TOP", UIParent, "TOP", 0, -200)
+        f:SetPoint("TOP", UIParent, "TOP", 0, -120)
     end
     f:Show()
     f:Raise()
+end
+
+local function ShowTradeWarning(key, p)
+    local f = tradeWarn
+    if not f then
+        f = BuildWarnPanel("GroupLogTradeWarning", "DIALOG")
+        tradeWarn = f
+    end
+    FillWarnPanel(f, key, p, "is trading with you")
+    f:ClearAllPoints()
+    if TradeFrame and TradeFrame:IsShown() then
+        f:SetPoint("TOPLEFT", TradeFrame, "TOPRIGHT", 8, 0)
+    else
+        f:SetPoint("TOP", UIParent, "TOP", 0, -120)
+    end
+    f:Show()
+    f:Raise()
+end
+
+local banner
+function ShowBanner(text)
+    if not banner then
+        banner = CreateFrame("Frame", "GroupLogBanner", UIParent)
+        banner:SetSize(900, 60)
+        banner:SetPoint("TOP", UIParent, "TOP", 0, -150)
+        banner:SetFrameStrata("HIGH")
+        banner.text = banner:CreateFontString(nil, "OVERLAY", GameFontNormalHuge and "GameFontNormalHuge" or "GameFontNormalLarge")
+        banner.text:SetPoint("CENTER")
+        banner.text:SetWidth(880)
+        banner.text:SetTextColor(1, 0.35, 0.28)
+        banner.text:SetShadowOffset(2, -2)
+        banner.text:SetShadowColor(0, 0, 0, 1)
+        banner:SetScript("OnUpdate", function(self, elapsed)
+            self.left = self.left - elapsed
+            if self.left <= 0 then
+                self:Hide()
+            elseif self.left < 1.5 then
+                self:SetAlpha(self.left / 1.5)
+            end
+        end)
+    end
+    banner.text:SetText(text)
+    banner.left = 7
+    banner:SetAlpha(1)
+    banner:Show()
+end
+
+local overlay
+local OVERLAY_ROWS = 8
+
+local function SaveOverlayPos(f)
+    local point, _, rel, x, y = f:GetPoint(1)
+    db.overlayPos = { point = point, rel = rel, x = x, y = y }
+end
+
+local function BuildOverlay()
+    local f = NewFrame("Frame", "GroupLogOverlay", UIParent)
+    f:SetSize(270, 60)
+    f:SetFrameStrata("MEDIUM")
+    f:SetMovable(true)
+    f:SetClampedToScreen(true)
+    f:EnableMouse(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", function(self)
+        self:StopMovingOrSizing()
+        SaveOverlayPos(self)
+    end)
+    local pos = db.overlayPos
+    if pos and pos.point then
+        f:SetPoint(pos.point, UIParent, pos.rel or pos.point, pos.x or 0, pos.y or 0)
+    else
+        f:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", -240, -220)
+    end
+
+    f.title = Text(f, "GameFontNormal")
+    f.title:SetPoint("TOPLEFT", 10, -9)
+    f.title:SetText("GroupLog")
+    f.title:SetTextColor(C_GOLD[1], C_GOLD[2], C_GOLD[3])
+    f.sub = Text(f, "GameFontDisableSmall")
+    f.sub:SetPoint("LEFT", f.title, "RIGHT", 8, 0)
+
+    local ok, close = pcall(CreateFrame, "Button", nil, f, "UIPanelCloseButton")
+    if ok and close then
+        close:SetSize(22, 22)
+        close:SetPoint("TOPRIGHT", 0, 0)
+        close:SetScript("OnClick", function()
+            if session then session.overlayClosed = true end
+            f:Hide()
+        end)
+    end
+
+    f.rows = {}
+    for i = 1, OVERLAY_ROWS do
+        local r = CreateFrame("Button", nil, f)
+        r:SetHeight(30)
+        r:SetPoint("TOPLEFT", 6, -26 - (i - 1) * 32)
+        r:SetPoint("TOPRIGHT", -6, -26 - (i - 1) * 32)
+        r.bg = r:CreateTexture(nil, "BACKGROUND")
+        r.bg:SetAllPoints()
+        r.bg:SetTexture(WHITE)
+        r.stripe = r:CreateTexture(nil, "ARTWORK")
+        r.stripe:SetPoint("TOPLEFT")
+        r.stripe:SetPoint("BOTTOMLEFT")
+        r.stripe:SetWidth(3)
+        r.stripe:SetTexture(WHITE)
+        r.stripe:SetVertexColor(C_RED[1], C_RED[2], C_RED[3])
+        r.name = Text(r, "GameFontHighlightSmall")
+        r.name:SetPoint("TOPLEFT", 9, -3)
+        r.stars = Text(r, "GameFontHighlightSmall", "RIGHT")
+        r.stars:SetPoint("TOPRIGHT", -6, -3)
+        r.note = Text(r, "GameFontDisableSmall")
+        r.note:SetPoint("BOTTOMLEFT", 9, 3)
+        r.note:SetPoint("BOTTOMRIGHT", -6, 3)
+        r:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+        r:SetScript("OnClick", function(self)
+            if self.key then OpenEditor(self.key) end
+        end)
+        r:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+            GameTooltip:SetText(self.key or "")
+            GameTooltip:AddLine("Click to edit rating or remark", 0.7, 0.7, 0.7)
+            GameTooltip:Show()
+        end)
+        r:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        r:Hide()
+        f.rows[i] = r
+    end
+    f.more = Text(f, "GameFontDisableSmall")
+    f:Hide()
+    overlay = f
+    return f
+end
+
+function UpdateOverlay()
+    if not db then return end
+    if not session or not IsInGroup() or session.overlayClosed then
+        if overlay then overlay:Hide() end
+        return
+    end
+    local items, flagged = {}, 0
+    for key, m in pairs(session.members) do
+        local p = db.players[key]
+        if not m.left and p and not SilenceReason(key, p) then
+            local warn = ShouldWarn(p)
+            local note = ShortNote(p)
+            if warn or p.rating or note then
+                if warn then flagged = flagged + 1 end
+                items[#items + 1] = { key = key, p = p, warn = warn, note = note }
+            end
+        end
+    end
+    local want = (db.groupWarning and flagged > 0) or (db.overlayAll and #items > 0)
+    if not want then
+        if overlay then overlay:Hide() end
+        return
+    end
+    table.sort(items, function(a, b)
+        local wa, wb = a.warn and 1 or 0, b.warn and 1 or 0
+        if wa ~= wb then return wa > wb end
+        local ra, rb = a.p.rating or 6, b.p.rating or 6
+        if ra ~= rb then return ra < rb end
+        return a.key < b.key
+    end)
+    local f = overlay or BuildOverlay()
+    local shown = math.min(#items, OVERLAY_ROWS)
+    for i, r in ipairs(f.rows) do
+        local it = items[i]
+        if i <= shown then
+            r.key = it.key
+            r.name:SetText(ColoredName(it.key, it.p.class) .. (it.key == session.leader and (HEX_DIM .. " (leader)|r") or ""))
+            r.stars:SetText(it.p.rating and StarString(it.p.rating, 11) or (HEX_DIM .. "no stars|r"))
+            r.note:SetText(it.note or (it.warn and "Tagged as a scammer" or ""))
+            if it.warn then
+                r.bg:SetVertexColor(0.45, 0.12, 0.10, 0.55)
+                r.stripe:Show()
+            else
+                r.bg:SetVertexColor(1, 1, 1, 0.04)
+                r.stripe:Hide()
+            end
+            r:Show()
+        else
+            r.key = nil
+            r:Hide()
+        end
+    end
+    local h = 26 + shown * 32 + 4
+    if #items > shown then
+        f.more:ClearAllPoints()
+        f.more:SetPoint("TOPLEFT", 10, -h)
+        f.more:SetText("+" .. (#items - shown) .. " more in the Current group tab")
+        f.more:Show()
+        h = h + 16
+    else
+        f.more:Hide()
+    end
+    f:SetHeight(h + 4)
+    if flagged > 0 then
+        f.sub:SetText(HEX_RED .. flagged .. (flagged == 1 and " warning" or " warnings") .. "|r")
+        Box(f, { 0.05, 0.06, 0.08, 0.92 }, C_RED, true)
+    else
+        f.sub:SetText(#items .. " rated in group")
+        Box(f, { 0.05, 0.06, 0.08, 0.92 }, { 0.62, 0.52, 0.32, 1 }, true)
+    end
+    f:Show()
 end
 
 local function OnInvite(name)
@@ -1428,6 +1750,15 @@ local function OnTradeShow()
     if not key or key == myKey then return end
     tradeInfo = { key = key }
     UpdateFromUnit(tradeInfo, "NPC")
+    local p = db.players[key]
+    if not p or SilenceReason(key, p, "NPC") then return end
+    if ShouldWarn(p) then
+        if db.inviteWarning then ShowTradeWarning(key, p) end
+        Print(HEX_RED .. "Trading with someone " .. WarnReason(p) .. ":|r " .. ColoredName(key, p.class) .. " "
+            .. StarString(p.rating) .. NoteSuffix(p))
+    elseif p.rating and db.chatAlerts then
+        Print("Trading with " .. ColoredName(key, p.class) .. " " .. StarString(p.rating) .. NoteSuffix(p))
+    end
 end
 
 local function OnTradeComplete()
@@ -1630,6 +1961,10 @@ local function Init()
     db = GroupLogDB
     db.players = db.players or {}
     db.alts = db.alts or {}
+    if db.leaderWarning ~= nil then
+        if db.groupWarning == nil then db.groupWarning = db.leaderWarning end
+        db.leaderWarning = nil
+    end
     for k, v in pairs(DEFAULTS) do
         if db[k] == nil then db[k] = v end
     end
@@ -1684,6 +2019,8 @@ ev:SetScript("OnEvent", function(_, event, ...)
         if inviteWarn then inviteWarn:Hide() end
     elseif event == "TRADE_SHOW" then
         OnTradeShow()
+    elseif event == "TRADE_CLOSED" then
+        if tradeWarn then tradeWarn:Hide() end
     elseif event == "UI_INFO_MESSAGE" then
         local a, b = ...
         local message = type(b) == "string" and b or a
@@ -1695,7 +2032,7 @@ for _, e in ipairs({
     "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "ZONE_CHANGED_NEW_AREA",
     "GROUP_ROSTER_UPDATE", "PARTY_LEADER_CHANGED",
     "PARTY_INVITE_REQUEST", "PARTY_INVITE_CANCEL",
-    "TRADE_SHOW", "UI_INFO_MESSAGE",
+    "TRADE_SHOW", "TRADE_CLOSED", "UI_INFO_MESSAGE",
 }) do
     pcall(ev.RegisterEvent, ev, e)
 end
