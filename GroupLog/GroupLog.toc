@@ -2,7 +2,7 @@
 ## Title: GroupLog
 ## Notes: Rate the players you group with, 1 to 5 stars with an optional remark, and get warned when you meet them again.
 ## Author: ungkevin97
-## Version: 1.0.1
+## Version: 1.0.2
 ## IconTexture: Interface\AddOns\GroupLog\GroupLog
 ## SavedVariables: GroupLogDB
 ## AddonCompartmentFunc: GroupLog_OnCompartmentClick
