@@ -1,0 +1,11 @@
+{
+  "name": "grouplog",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "icons": "node scripts/render-icons.mjs"
+  },
+  "devDependencies": {
+    "@resvg/resvg-js": "^2.6.2"
+  }
+}
