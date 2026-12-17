@@ -1215,6 +1215,60 @@ function GroupLog_OnCompartmentClick()
     Toggle()
 end
 
+local function Metadata(field)
+    local get = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
+    return get and get(ADDON, field)
+end
+
+local function OpenFromOptions()
+    if SettingsPanel and SettingsPanel:IsShown() then
+        if not pcall(HideUIPanel, SettingsPanel) then pcall(SettingsPanel.Hide, SettingsPanel) end
+    end
+    if InterfaceOptionsFrame and InterfaceOptionsFrame:IsShown() then pcall(HideUIPanel, InterfaceOptionsFrame) end
+    if GameMenuFrame and GameMenuFrame:IsShown() then pcall(HideUIPanel, GameMenuFrame) end
+    Open(3)
+end
+
+local function CreateOptionsPanel()
+    local p = CreateFrame("Frame")
+    p.name = "GroupLog"
+
+    local icon = p:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(32, 32)
+    icon:SetPoint("TOPLEFT", 16, -16)
+    icon:SetTexture(ICON)
+
+    local title = p:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    title:SetPoint("TOPLEFT", icon, "TOPRIGHT", 10, 1)
+    title:SetText("GroupLog")
+
+    local ver = p:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    ver:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -3)
+    ver:SetText("v" .. (Metadata("Version") or "?"))
+
+    local line = p:CreateTexture(nil, "ARTWORK")
+    line:SetColorTexture(1, 1, 1, 0.15)
+    line:SetHeight(1)
+    line:SetPoint("TOPLEFT", icon, "BOTTOMLEFT", 0, -10)
+    line:SetPoint("RIGHT", p, "RIGHT", -16, 0)
+
+    local notes = p:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    notes:SetPoint("TOPLEFT", line, "BOTTOMLEFT", 0, -12)
+    notes:SetPoint("RIGHT", p, "RIGHT", -16, 0)
+    notes:SetJustifyH("LEFT")
+    notes:SetText(Metadata("Notes") or "")
+
+    local btn = Button(p, "Open Settings", 220, 26, OpenFromOptions)
+    btn:SetPoint("TOPLEFT", notes, "BOTTOMLEFT", 0, -16)
+
+    if Settings and Settings.RegisterCanvasLayoutCategory and Settings.RegisterAddOnCategory then
+        local category = Settings.RegisterCanvasLayoutCategory(p, p.name)
+        Settings.RegisterAddOnCategory(category)
+    elseif InterfaceOptions_AddCategory then
+        InterfaceOptions_AddCategory(p)
+    end
+end
+
 local function BuildEditor()
     local e = CreatePanel("GroupLogEditor", 420, 332, "")
     tinsert(UISpecialFrames, "GroupLogEditor")
@@ -2013,6 +2067,7 @@ local function Init()
     }
 
     CreateMinimapButton()
+    pcall(CreateOptionsPanel)
     SetupTooltip()
     SetupUnitMenus()
     Print("loaded. Type |cffffff00/glog|r or click the minimap button.")
