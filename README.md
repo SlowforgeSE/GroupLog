@@ -10,7 +10,7 @@ Copy the `GroupLog` folder into the `Interface\AddOns` folder of your WoW: Forev
 
 ## Usage
 
-Type `/glog` or click the minimap button. `/glog help` lists all commands.
+Type `/glog` or click the minimap button. Type `/glog First Last` to look up or rate a player. `/glog help` lists all commands.
 
 ## License
 

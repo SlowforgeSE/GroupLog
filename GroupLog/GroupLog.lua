@@ -233,6 +233,15 @@ local function SortedTags(tags)
     return list
 end
 
+local function TagLine(p)
+    local list = SortedTags(p and p.tags)
+    if #list == 0 then return nil end
+    for i, t in ipairs(list) do
+        list[i] = (IS_BAD[t] and HEX_RED or "|cff9fd98a") .. t .. "|r"
+    end
+    return table.concat(list, HEX_DIM .. "  ·  |r")
+end
+
 local function NoteText(p)
     if not p then return nil end
     local tags = SortedTags(p.tags)
@@ -659,6 +668,40 @@ local function CheckBox(parent, label, x, y, get, set, radio)
     return b
 end
 
+local function Stepper(parent, label, x, y, opts)
+    local holder = CreateFrame("Frame", nil, parent)
+    holder:SetPoint("TOPLEFT", x, y)
+    holder:SetSize(300, 22)
+    local text = Text(holder, "GameFontHighlightSmall")
+    text:SetPoint("LEFT", 0, 0)
+    text:SetText(label)
+    local minus = Button(holder, "-", 22, 20)
+    minus:SetPoint("LEFT", text, "RIGHT", 8, 0)
+    local value = Text(holder, "GameFontHighlight", "CENTER")
+    value:SetWidth(52)
+    value:SetPoint("LEFT", minus, "RIGHT", 2, 0)
+    local plus = Button(holder, "+", 22, 20)
+    plus:SetPoint("LEFT", value, "RIGHT", 2, 0)
+    local function Change(d)
+        local v = math.floor(((opts.get() or opts.min) + d) / opts.step + 0.5) * opts.step
+        opts.set(math.min(opts.max, math.max(opts.min, v)))
+        holder.Sync()
+    end
+    minus:SetScript("OnClick", function() Change(-opts.step) end)
+    plus:SetScript("OnClick", function() Change(opts.step) end)
+    holder.Sync = function()
+        local v = opts.get() or opts.min
+        value:SetText(opts.format(v))
+        if minus.SetEnabled then
+            minus:SetEnabled(v > opts.min)
+            plus:SetEnabled(v < opts.max)
+        end
+        holder:SetAlpha((not opts.enabled or opts.enabled()) and 1 or 0.5)
+    end
+    controls[#controls + 1] = holder
+    return holder
+end
+
 local function SectionHeader(parent, text, x, y)
     local h = Text(parent, "GameFontNormal")
     h:SetPoint("TOPLEFT", x, y)
@@ -834,6 +877,25 @@ end
 
 local ROW_H = 38
 
+local function ShowRowTooltip(r)
+    if not r.key then return end
+    local p = db.players[r.key] or r.m or {}
+    GameTooltip:SetOwner(r, "ANCHOR_RIGHT")
+    GameTooltip:SetText(ColoredName(r.key, p.class))
+    if p.rating then GameTooltip:AddLine(StarString(p.rating, 14)) end
+    local tags = TagLine(p)
+    if tags then GameTooltip:AddLine(tags, 1, 1, 1, true) end
+    if p.note and p.note ~= "" then
+        GameTooltip:AddLine("\"" .. Esc(p.note) .. "\"", 0.81, 0.78, 0.72, true)
+    end
+    if r.silenced then
+        GameTooltip:AddLine("Silenced (" .. REASON_TEXT[r.silenced] .. ")", 0.54, 0.52, 0.47)
+    end
+    GameTooltip:AddLine(HistoryText(p), 0.54, 0.52, 0.47, true)
+    GameTooltip:AddLine("Click to edit", 0.6, 0.6, 0.6)
+    GameTooltip:Show()
+end
+
 local function CreatePlayerRow(parent)
     local r = CreateFrame("Button", nil, parent)
     local hl = r:CreateTexture(nil, "HIGHLIGHT")
@@ -864,11 +926,13 @@ local function CreatePlayerRow(parent)
     r.info:SetPoint("TOPLEFT", 296, -21)
     r.info:SetPoint("RIGHT", r.edit, "LEFT", -8, 0)
     r:SetScript("OnClick", function() OpenEditor(r.key) end)
+    r:SetScript("OnEnter", ShowRowTooltip)
+    r:SetScript("OnLeave", function() GameTooltip:Hide() end)
     return r
 end
 
 local function FillPlayerRow(r, item)
-    r.key = item.key
+    r.key, r.m, r.silenced = item.key, item.m, item.silenced
     local p = db.players[item.key] or item.m or {}
     r.bar:SetColorTexture(ClassRGB(p.class))
     r.name:SetText(ColoredName(item.key, p.class) .. (item.leader and (" " .. HEX_GOLD .. "Leader|r") or ""))
@@ -883,6 +947,7 @@ local function FillPlayerRow(r, item)
         r.note:SetText(HEX_DIM .. (p.rating and "No remark" or "Not rated yet") .. "|r")
     end
     r.info:SetText(HistoryText(p))
+    if GameTooltip:IsShown() and GameTooltip:GetOwner() == r then ShowRowTooltip(r) end
 end
 
 local function BuildGroupPage(f)
@@ -927,13 +992,26 @@ local LOG_FILTERS = {
     { "warn", "Warnings" },
     { "fav", "Favourites" },
     { "unrated", "Unrated" },
+    { "silenced", "Silenced" },
 }
 
-local function MatchFilter(id, p)
+local function MatchFilter(id, p, silenced)
     if id == "warn" then return ShouldWarn(p) end
     if id == "fav" then return p.rating and p.rating >= 4 end
     if id == "unrated" then return not p.rating end
+    if id == "silenced" then return silenced ~= nil end
     return true
+end
+
+local function MatchSearch(q, key, p)
+    if q == "" or key:lower():find(q, 1, true) then return true end
+    if p.note and p.note:lower():find(q, 1, true) then return true end
+    if p.tags then
+        for tag in pairs(p.tags) do
+            if tag:lower():find(q, 1, true) then return true end
+        end
+    end
+    return false
 end
 
 local function BuildLogPage(f)
@@ -941,12 +1019,12 @@ local function BuildLogPage(f)
     page:SetPoint("TOPLEFT", 12, -70)
     page:SetPoint("BOTTOMRIGHT", -12, 32)
     page.filter = "all"
-    page.search = SearchBox(page, 210, "Search name or remark", function() page:Update() end)
+    page.search = SearchBox(page, 164, "Name, tag or note", function() page:Update() end)
     page.search:SetPoint("TOPLEFT", 6, -2)
     page.filterButtons = {}
     local prev
     for _, def in ipairs(LOG_FILTERS) do
-        local b = CreateTagButton(page, def[2], 100)
+        local b = CreateTagButton(page, def[2], 90)
         b.id = def[1]
         if prev then b:SetPoint("LEFT", prev, "RIGHT", 6, 0) else b:SetPoint("LEFT", page.search, "RIGHT", 12, 0) end
         b:SetScript("OnClick", function() page.filter = b.id; page:Update() end)
@@ -961,19 +1039,21 @@ local function BuildLogPage(f)
     page.list.onUpdate = function(list) f.footer:SetText(list:Range()) end
     function page:Update()
         local q = strtrim(self.search:GetText() or ""):lower()
-        local counts = { all = 0, warn = 0, fav = 0, unrated = 0 }
+        local counts = {}
+        for _, def in ipairs(LOG_FILTERS) do counts[def[1]] = 0 end
         local data = {}
         for key, p in pairs(db.players) do
             if key ~= myKey then
+                local silenced = SilenceReason(key, p)
                 for _, def in ipairs(LOG_FILTERS) do
-                    if MatchFilter(def[1], p) then counts[def[1]] = counts[def[1]] + 1 end
+                    if MatchFilter(def[1], p, silenced) then counts[def[1]] = counts[def[1]] + 1 end
                 end
-                local hit = q == "" or key:lower():find(q, 1, true) or (p.note and p.note:lower():find(q, 1, true))
-                if hit and MatchFilter(self.filter, p) then
+                if MatchFilter(self.filter, p, silenced) and MatchSearch(q, key, p) then
                     data[#data + 1] = {
                         key = key,
                         last = math.max(p.last or p.ratedAt or 0, p.lastTrade or 0),
                         sub = ClassName(p.class) or "",
+                        silenced = silenced,
                     }
                 end
             end
@@ -1060,20 +1140,27 @@ local function BuildSettingsPage(f)
         function() return db.tooltip end, function(v) db.tooltip = v end)
     CheckBox(page, "Ask to rate the group after a dungeon", X, -270,
         function() return db.promptOnLeave end, function(v) db.promptOnLeave = v end)
-    CheckBox(page, "Ask to rate after a trade", X, -294,
+    Stepper(page, "Only if the group lasted at least", X + 26, -294, {
+        min = 0, max = 60, step = 5,
+        get = function() return db.promptMinMinutes end,
+        set = function(v) db.promptMinMinutes = v end,
+        format = function(v) return v .. " min" end,
+        enabled = function() return db.promptOnLeave end,
+    })
+    CheckBox(page, "Ask to rate after a trade", X, -318,
         function() return db.tradePrompt end, function(v) db.tradePrompt = v end)
-    CheckBox(page, "Scammer tag always warns", X, -318,
+    CheckBox(page, "Scammer tag always warns", X, -342,
         function() return db.scammerWarns end, function(v) db.scammerWarns = v end)
-    CheckBox(page, "Show minimap button", X, -342,
+    CheckBox(page, "Show minimap button", X, -366,
         function() return not db.hideMinimap end,
         function(v)
             db.hideMinimap = not v
             if GroupLogMinimapButton then GroupLogMinimapButton:SetShown(v) end
         end)
 
-    SectionHeader(page, "Warn at this rating or lower", X, -378)
+    SectionHeader(page, "Warn at this rating or lower", X, -398)
     for i = 1, 3 do
-        CheckBox(page, i .. (i == 1 and " star" or " stars"), X + 3 + (i - 1) * 100, -402,
+        CheckBox(page, i .. (i == 1 and " star" or " stars"), X + 3 + (i - 1) * 100, -420,
             function() return db.warnThreshold == i end,
             function() db.warnThreshold = i end, true)
     end
@@ -1309,6 +1396,7 @@ local function BuildEditor()
         Refresh()
     end)
     save:SetPoint("BOTTOMRIGHT", -14, 14)
+    e.panel.edit:SetScript("OnEnterPressed", function() save:Click() end)
     local cancel = Button(e, "Cancel", 90, 22, function() e:Hide() end)
     cancel:SetPoint("RIGHT", save, "LEFT", -8, 0)
     editor = e
@@ -1352,6 +1440,7 @@ end
 
 local function BuildPrompt()
     local pr = CreatePanel("GroupLogPrompt", PROMPT_W, 300, "Rate your group")
+    tinsert(UISpecialFrames, "GroupLogPrompt")
     pr:SetPoint("CENTER", 0, 80)
     pr.subline = Text(pr, "GameFontDisableSmall")
     pr.subline:SetPoint("TOPLEFT", 14, -36)
@@ -1481,15 +1570,6 @@ local function FindInvitePopup()
         if f and f:IsShown() and f.which == "PARTY_INVITE" then return f end
     end
     return nil
-end
-
-local function TagLine(p)
-    local list = SortedTags(p and p.tags)
-    if #list == 0 then return nil end
-    for i, t in ipairs(list) do
-        list[i] = (IS_BAD[t] and HEX_RED or "|cff9fd98a") .. t .. "|r"
-    end
-    return table.concat(list, HEX_DIM .. "  ·  |r")
 end
 
 local function InviteTimeoutDefault()
@@ -2024,7 +2104,14 @@ SlashCmdList.GROUPLOG = function(msg)
         SyncControls()
         Print("Minimap button " .. (db.hideMinimap and "hidden." or "shown."))
     else
-        Print("/glog - open | /glog rate | /glog log | /glog settings | /glog silence First Last | /glog unsilence First Last | /glog minimap")
+        local name = strtrim(msg or "")
+        local key = cmd ~= "help" and FindKey(name)
+        if key and key ~= myKey and (db.players[key] or name:find("%S%s+%S")) then
+            OpenEditor(key, nil, not db.players[key] and "Not in your log yet" or nil)
+            return
+        end
+        Print("/glog - open | /glog First Last - look up or rate a player | /glog rate | /glog log | /glog settings"
+            .. " | /glog silence First Last | /glog unsilence First Last | /glog minimap")
     end
 end
 
